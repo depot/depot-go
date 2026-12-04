@@ -29,6 +29,8 @@ type Machine struct {
 	Key        string
 
 	client           *client.Client
+	reportHealthCtx  context.Context
+	stopReportHealth context.CancelFunc
 	reportHealthDone chan struct{}
 }
 
@@ -61,14 +63,19 @@ func AcquireDagger(ctx context.Context, buildID, token, platform, engineVersion 
 }
 
 func AcquireMachineEngine(ctx context.Context, buildID, token, platform string, engineKind EngineKind, engineVersion string) (*Machine, error) {
+	// Health reporting continues until Release even when acquisition is complete.
+	healthCtx, stopHealth := context.WithCancel(context.Background())
 	m := &Machine{
 		BuildID:          buildID,
 		Token:            token,
 		Platform:         platform,
+		reportHealthCtx:  healthCtx,
+		stopReportHealth: stopHealth,
 		reportHealthDone: make(chan struct{}),
 	}
 
 	go func() {
+		defer close(m.reportHealthDone)
 		err := m.ReportHealth()
 		if err != nil {
 			log.Printf("warning: failed to report health for %s machine: %v\n", m.Platform, err)
@@ -119,6 +126,7 @@ func AcquireMachineEngine(ctx context.Context, buildID, token, platform string, 
 			select {
 			case <-time.After(time.Duration(connection.Pending.WaitMs) * time.Millisecond):
 			case <-ctx.Done():
+				_ = m.Release()
 				return nil, ctx.Err()
 			}
 			continue
@@ -137,11 +145,15 @@ func (m *Machine) ReportHealth() error {
 		return errors.Errorf("unsupported platform: %s", m.Platform)
 	}
 
+	ctx := m.reportHealthCtx
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	client := api.NewBuildClient()
-	for {
-		err := m.doReportHealth(context.Background(), client, builderPlatform)
+	for ctx.Err() == nil {
+		err := m.doReportHealth(ctx, client, builderPlatform)
 		if err != nil {
-			if errors.Is(err, context.Canceled) {
+			if ctx.Err() != nil || errors.Is(err, context.Canceled) {
 				return nil
 			}
 			fmt.Printf("error reporting health: %s", err.Error())
@@ -149,10 +161,11 @@ func (m *Machine) ReportHealth() error {
 		}
 		select {
 		case <-time.After(5 * time.Second):
-		case <-m.reportHealthDone:
+		case <-ctx.Done():
 			return nil
 		}
 	}
+	return nil
 }
 
 func (m *Machine) doReportHealth(ctx context.Context, client cliv1connect.BuildServiceClient, builderPlatform cliv1.BuilderPlatform) error {
@@ -164,7 +177,10 @@ func (m *Machine) doReportHealth(ctx context.Context, client cliv1connect.BuildS
 }
 
 func (m *Machine) Release() error {
-	close(m.reportHealthDone)
+	if m.stopReportHealth != nil {
+		m.stopReportHealth()
+		<-m.reportHealthDone
+	}
 	if m.client != nil {
 		return m.client.Close()
 	}
