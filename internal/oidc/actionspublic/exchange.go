@@ -10,6 +10,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/depot/depot-go/internal/ci"
 	"github.com/depot/depot-go/internal/useragent"
 )
 
@@ -27,6 +28,11 @@ func RetrieveToken(ctx context.Context, audience string) (string, error) {
 
 	// Skip if not a pull_request workflow
 	if eventName != "pull_request" {
+		return "", nil
+	}
+
+	// Skip on Depot CI: the issuer looks runs up on GitHub, where Depot CI runs don't exist, so polling would only time out
+	if ci.IsRunningInDepotCI(os.Getenv) {
 		return "", nil
 	}
 
